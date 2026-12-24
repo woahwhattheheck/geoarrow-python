@@ -10,6 +10,7 @@ import json
 
 import geoarrow.pyarrow as _ga
 from geoarrow.pyarrow import _compute, _type
+from geoarrow.types.type_pyarrow import BoxType as _BoxType
 
 import pyarrow as _pa
 import pyarrow.parquet as _pq
@@ -322,7 +323,8 @@ def _geoparquet_column_spec_from_type(type, add_geometry_types=None, encoding=No
         maybe_known_dimensions = type.dimensions
         if (
             add_geometry_types is not False
-            and maybe_known_geometry_type != _ga.GeometryType.GEOMETRY
+            and maybe_known_geometry_type
+            not in (_ga.GeometryType.GEOMETRY, _ga.GeometryType.BOX)
             and maybe_known_dimensions != _ga.Dimensions.UNKNOWN
         ):
             geometry_type = _GEOPARQUET_GEOMETRY_TYPE_LABELS[
@@ -422,6 +424,18 @@ def _geoparquet_update_spec_bbox(item, spec):
 def _geoparquet_encode_chunked_array(
     item, spec, add_geometry_types=None, add_bbox=False, check_wkb=True
 ):
+    item_type = item.type
+    box_wkb = None
+    if isinstance(item_type, _BoxType):
+        from ._box import box_as_geometry
+
+        if spec["encoding"] == "WKB":
+            box_wkb = item = box_as_geometry(item, item_type, _type.wkb())
+        else:
+            item = box_as_geometry(item, item_type)
+            if add_geometry_types is None:
+                _geoparquet_update_spec_geometry_types(item, spec)
+
     # For geoarrow encodings we still need to collect the geometry types
     # and infer what we think the encoding might be to ensure it is appropriate
     unique_geometry_types = None
@@ -450,13 +464,18 @@ def _geoparquet_encode_chunked_array(
         spec["encoding"] = inferred_geoarrow_encoding
 
     if spec["encoding"] == "WKB":
-        item_out = _ga.as_wkb(item, strict_iso_wkb=check_wkb)
+        # Box bounds were just encoded by the ISO WKB kernel above.
+        item_out = (
+            box_wkb
+            if box_wkb is not None
+            else _ga.as_wkb(item, strict_iso_wkb=check_wkb)
+        )
 
         # If input was WKT, use the WKB-encoded value to perform calculations
         if (
-            _pa.types.is_string(item.type)
-            or _pa.types.is_large_string(item.type)
-            or isinstance(item.type, _ga.WktType)
+            _pa.types.is_string(item_type)
+            or _pa.types.is_large_string(item_type)
+            or isinstance(item_type, _ga.WktType)
         ):
             item_calc = item_out
         else:

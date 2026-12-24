@@ -396,3 +396,97 @@ def test_table_to_geoarrow():
         tab_no_cols, {"col_name": {"encoding": "WKB"}}
     )
     assert tab_no_cols_geo == tab_no_cols
+
+
+def _boxes(values, crs=ga.OGC_CRS84):
+    box = types.box().to_pyarrow().with_crs(crs)
+    return box.wrap_array(pa.array(values, type=box.storage_type))
+
+
+@pytest.mark.parametrize("encoding", ["WKB", io.geoparquet_encoding_geoarrow()])
+@pytest.mark.parametrize("split", [False, True])
+def test_write_box_geometries(tmp_path, encoding, split):
+    # Regular box, null, empty, and two sides of the antimeridian.
+    values = [
+        (1.0, 2.0, 3.0, 4.0),
+        None,
+        (float("inf"), float("inf"), -float("inf"), -float("inf")),
+        (177.0, -18.0, -179.0, -16.0),
+    ]
+    arr = _boxes(values)
+    src = pa.chunked_array([arr[:2], arr[2:]]) if split else arr
+    p = tmp_path / "boxes.parquet"
+    io.write_geoparquet_table(
+        pa.table({"geometry": src}),
+        p,
+        geometry_encoding=encoding,
+        write_geometry_types=True,
+        write_bbox=True,
+    )
+    out = io.read_geoparquet_table(p).column("geometry")
+    assert out.type.crs == arr.type.crs
+    assert out[1].as_py() is None
+    wkts = ga.as_wkt(out).to_pylist()
+    assert wkts[2] in ("POLYGON EMPTY", "MULTIPOLYGON EMPTY", "MULTIPOLYGON (EMPTY)")
+    assert "177 -18, 180 -18, 180 -16, 177 -16, 177 -18" in wkts[3]
+    assert "-180 -18, -179 -18, -179 -16, -180 -16, -180 -18" in wkts[3]
+    assert wkts[3].startswith("MULTIPOLYGON")
+    metadata = json.loads(parquet.read_schema(p).metadata[b"geo"])["columns"][
+        "geometry"
+    ]
+    assert metadata["encoding"] == ("WKB" if encoding == "WKB" else "multipolygon")
+    assert set(metadata["geometry_types"]) == (
+        {"Polygon", "MultiPolygon"} if encoding == "WKB" else {"MultiPolygon"}
+    )
+
+
+def _write_bounds(tmp_path, arr, **kwargs):
+    path = tmp_path / "bounds.parquet"
+    io.write_geoparquet_table(pa.table({"geometry": arr}), path, **kwargs)
+    return io.read_geoparquet_table(path).column("geometry")
+
+
+def test_write_regular_box_with_default_metadata(tmp_path):
+    arr = _boxes([(1.0, 2.0, 3.0, 4.0), None])
+    result = _write_bounds(tmp_path, arr)
+    assert ga.as_wkt(result).to_pylist() == [
+        "POLYGON ((1 2, 3 2, 3 4, 1 4, 1 2))",
+        None,
+    ]
+    assert result.type.crs == arr.type.crs
+
+
+def test_write_wrapped_box_without_geometry_type_metadata(tmp_path):
+    arr = _boxes([(177.0, -18.0, -179.0, -16.0)])
+    result = _write_bounds(tmp_path, arr, write_geometry_types=False)
+    assert ga.as_wkt(result).to_pylist()[0].startswith("MULTIPOLYGON")
+
+
+def test_write_wrapped_box_without_longitude_crs(tmp_path):
+    arr = _boxes([(170.0, 2.0, -174.0, 4.0)], crs=None)
+    with pytest.raises(ValueError, match="geographic longitude"):
+        _write_bounds(tmp_path, arr)
+
+
+def test_write_wrapped_box_with_spherical_edges(tmp_path):
+    arr = ga.with_edge_type(_boxes([(170.0, 2.0, -174.0, 4.0)]), ga.EdgeType.SPHERICAL)
+    with pytest.raises(ValueError, match="non-planar"):
+        _write_bounds(tmp_path, arr)
+
+
+@pytest.mark.parametrize("west,east", [(180.0, -174.0), (173.0, -180.0)])
+def test_write_box_at_longitude_seam(tmp_path, west, east):
+    result = _write_bounds(
+        tmp_path,
+        _boxes([(west, 2.0, east, 4.0)]),
+        geometry_encoding=io.geoparquet_encoding_geoarrow(),
+    )
+    assert len(result[0].as_py()) == 1
+
+
+@pytest.mark.parametrize(
+    "bounds", [(180.0, 2.0, -180.0, 4.0), (173.0, 2.0, -174.0, 2.0)]
+)
+def test_write_degenerate_wrapped_box(tmp_path, bounds):
+    with pytest.raises(ValueError, match="no polygonal area"):
+        _write_bounds(tmp_path, _boxes([bounds]))
